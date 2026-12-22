@@ -36,16 +36,24 @@ function distToPoly(x, y, p) {
   return d;
 }
 
-// The models are glTF JSON with the binary inlined as base64 (the host serves .json, not .glb).
+// The models are glTF JSON with the geometry inlined as base64 (the host serves .json, not .glb).
 // Rebuild a binary GLB in memory so nothing is fetched from a data: URL.
-async function fetchModel(url, sizeHint, onProgress) {
+async function fetchModel(url, sizeHint, onProgress, blobs) {
   const r = await fetch(url);
   if (!r.ok) throw new Error('model ' + r.status);
-  const total = +r.headers.get('content-length') || sizeHint || 0;
+  const total = sizeHint || +r.headers.get('content-length') || 0;
   const reader = r.body.getReader(); const parts = []; let got = 0;
-  for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(value); got += value.length; onProgress && onProgress(got, total); }
+  for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(value); got += value.length; onProgress && onProgress(Math.min(got, total), total); }
   const all = new Uint8Array(got); let o = 0; for (const p of parts) { all.set(p, o); o += p.length; }
   const json = JSON.parse(new TextDecoder().decode(all));
+  // Pictures sit beside the model as ordinary .jpg files: load them together and hand them over as blobs.
+  const dir = url.slice(0, url.lastIndexOf('/') + 1);
+  await Promise.all((json.images || []).map(async (im) => {
+    if (!im.uri || /^(data|blob):/.test(im.uri)) return;
+    const q = await fetch(dir + im.uri); if (!q.ok) throw new Error('picture ' + q.status);
+    const b = await q.blob(); got += b.size; onProgress && onProgress(Math.min(got, total), total);
+    im.uri = URL.createObjectURL(b); blobs.push(im.uri);
+  }));
   const uri = json.buffers[0].uri; delete json.buffers[0].uri;
   const bin = atob(uri.slice(uri.indexOf(',') + 1));
   const binLen = bin.length, binPad = (4 - binLen % 4) % 4;
@@ -101,10 +109,10 @@ export async function start(host, cfg, { onProgress, onReady, onError }) {
   }
 
   const loader = new GLTFLoader(); loader.setMeshoptDecoder(MeshoptDecoder);
-  let gltf;
+  let gltf; const blobs = [];
   try {
-    const glb = await fetchModel(cfg.model, cfg.size, onProgress);
-    gltf = await new Promise((res, rej) => loader.parse(glb, '', res, rej));
+    const glb = await fetchModel(cfg.model, cfg.size, onProgress, blobs);
+    gltf = await new Promise((res, rej) => loader.parse(glb, '', res, rej)); blobs.forEach((u) => URL.revokeObjectURL(u));
   } catch (e) { onError && onError(e); renderer.dispose(); renderer.domElement.remove(); return null; }
 
   gltf.scene.traverse((o) => {
